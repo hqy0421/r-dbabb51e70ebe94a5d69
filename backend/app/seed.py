@@ -22,7 +22,15 @@ from app.core.config import settings
 from app.core.security import encrypt_secret, hash_password, mask
 from app.db.base import utcnow
 from app.db.session import SessionLocal, init_db
-from app.models import ChannelType, Monitor, MonitorStatus, NotificationChannel, StatusPage, User
+from app.models import (
+    ChannelType,
+    Monitor,
+    MonitorStatus,
+    NotificationChannel,
+    NotificationDelivery,
+    StatusPage,
+    User,
+)
 from app.services import incidents as incident_engine
 from app.services.checker import CheckTarget, run_check
 from app.services.http_client import set_transport
@@ -150,6 +158,12 @@ async def seed(reset: bool) -> int:
                     incident_engine.record_check(db, fresh, result)
         finally:
             set_transport(None)
+
+        # The seeded history is synthetic, and so are the alerts its
+        # transitions queued: drop the pending deliveries so the next boot
+        # does not replay them against the demo webhook for real.
+        db.query(NotificationDelivery).delete()
+        db.commit()
 
         summary = [
             (monitor.name, db.get(Monitor, monitor.id).status) for monitor in created

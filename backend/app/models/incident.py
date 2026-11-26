@@ -13,6 +13,7 @@ from app.db.base import Base, utcnow
 
 if TYPE_CHECKING:
     from app.models.monitor import Monitor
+    from app.models.notification_delivery import NotificationDelivery
 
 
 class IncidentStatus(StrEnum):
@@ -49,3 +50,6 @@ class Incident(Base):
     notes: Mapped[str | None] = mapped_column(Text, default=None)
 
     monitor: Mapped["Monitor"] = relationship(back_populates="incidents")
+    deliveries: Mapped[list["NotificationDelivery"]] = relationship(
+        back_populates="incident", cascade="all, delete-orphan"
+    )

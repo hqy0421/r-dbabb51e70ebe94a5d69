@@ -45,6 +45,11 @@ class Settings(BaseSettings):
 
     # --- Notifications -----------------------------------------------------
     notifications_dry_run: bool = False
+    # Delivery budget per alert per channel: attempts before a delivery is
+    # marked failed for good, and the backoff between those attempts.
+    notifications_max_attempts: int = Field(default=5, ge=1, le=25)
+    notifications_retry_base_seconds: float = Field(default=30.0, gt=0, le=3600)
+    notifications_retry_max_seconds: float = Field(default=900.0, gt=0, le=86400)
 
     @field_validator("app_url", "public_api_url")
     @classmethod

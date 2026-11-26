@@ -9,7 +9,10 @@ The rules, in full:
 * crossing the threshold opens exactly one incident — later failures append to
   it rather than creating duplicates;
 * the first passing check after an incident resolves it and records the
-  downtime.
+  downtime;
+* opening or resolving an incident queues one pending notification per
+  enabled channel, committed with the transition itself (the delivery
+  outbox — see ``services.notifications``).
 
 Thresholds are why a single dropped packet does not page anyone at 3am.
 """
@@ -122,6 +125,19 @@ def record_check(
             )
 
     transition.new_status = monitor.status
+    if transition.incident_opened is not None or transition.incident_resolved is not None:
+        # The accepted transition and its pending notifications commit in this
+        # one transaction: after a restart the outbox replays exactly the
+        # channels that still owe a delivery, no more and no fewer.
+        db.flush()  # a brand-new incident needs its id for the delivery rows
+        from app.services import notifications  # local: that module imports this one
+
+        notifications.enqueue_pending(
+            db,
+            monitor,
+            transition.incident_opened or transition.incident_resolved,
+            recovered=transition.incident_resolved is not None,
+        )
     db.commit()
     db.refresh(check)
     return check, transition

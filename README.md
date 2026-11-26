@@ -206,6 +206,26 @@ Each channel keeps delivered/failed counters and its last error, and has a **Tes
 that sends a real alert. `NOTIFICATIONS_DRY_RUN=true` renders and records alerts without
 sending them — used by the test suite and handy for demos.
 
+### Delivery guarantees
+
+Alerts go through an **outbox**: when an incident opens or resolves, one
+`notification_deliveries` row per enabled channel is written in the *same transaction*
+as the transition, and every send is driven from those rows. In practice:
+
+- **A restart loses nothing.** The scheduler drains the outbox on every tick, so
+  deliveries that were pending when the process stopped are picked up again — and only
+  those: a channel that already confirmed is never resent because another one failed.
+- **Retries back off** (`NOTIFICATIONS_RETRY_BASE_SECONDS`, doubling up to
+  `NOTIFICATIONS_RETRY_MAX_SECONDS`) and give up after `NOTIFICATIONS_MAX_ATTEMPTS`
+  attempts, at which point the delivery is marked `failed` and the incident timeline
+  records the final result.
+- **Retries are recognisable.** Every attempt of a delivery carries the same
+  `delivery_id` (webhook payload and `X-PulseWatch-Delivery` header; a `ref:` line on
+  Discord/Telegram), so a receiver can deduplicate a retry of a send whose response
+  never arrived.
+- **Order is preserved per channel.** A "recovered" alert is never sent while the
+  "down" alert for the same incident is still pending on that channel.
+
 ---
 
 ## Status pages
@@ -279,7 +299,7 @@ on their own. The public status page is at <http://localhost:3000/status/acme>.
 make test
 ```
 
-32 tests. Checks are routed into the app's own `/demo` endpoints through an ASGI transport,
+42 tests. Checks are routed into the app's own `/demo` endpoints through an ASGI transport,
 so the engine runs against real HTTP responses without touching the network.
 
 - **engine**: healthy, slow (degraded), wrong status, timeout, and a private target refused
@@ -289,6 +309,9 @@ so the engine runs against real HTTP responses without touching the network.
 - **scheduler**: claiming pushes the next check forward, paused monitors are never claimed,
   jitter stays within bounds, a tick runs and records checks, concurrency is bounded without
   dropping work
+- **deliveries**: queued in the same transaction as the transition, a restart retries only
+  the channels still owed one, retries keep a stable `delivery_id`, recovery never
+  overtakes a pending outage on the same channel, backoff and the recorded final failure
 - **API**: authentication, ownership (another account gets 404), private URLs and forbidden
   headers refused, "Run check now", uptime and partial windows, masked credentials
 - **status pages**: public with no session, no URLs leaked, unpublished pages hidden
@@ -331,8 +354,9 @@ This is a portfolio-scale system, and it is honest about where that shows:
   million rows a month; `make prune` enforces retention, and a larger install would roll
   checks up into hourly aggregates.
 - **SQLite.** Fine for local use and the demo; use PostgreSQL for anything shared.
-- **Alerting is fire-and-forget.** A failed delivery is recorded on the channel and the
-  incident timeline but not retried.
+- **Delivery is at-least-once.** A send that crashes between the receiver's success and
+  the local commit is retried; the stable `delivery_id` is what lets a receiver
+  deduplicate. Exactly-once would need the receiver to participate.
 
 ---
 
@@ -344,18 +368,18 @@ backend/
     api/routes/   auth · monitors · incidents · channels · status_pages · demo · system
     core/         config · security · errors · net (SSRF guard) · rate_limit
     db/           engine (WAL for SQLite), session, base
-    models/       User · Monitor · MonitorCheck · Incident · NotificationChannel · StatusPage
+    models/       User · Monitor · MonitorCheck · Incident · NotificationChannel · NotificationDelivery · StatusPage
     schemas/      Pydantic models, including the public status page shape
     services/
       scheduler.py      claim · bounded workers · jitter · lifecycle
       checker.py        one request, classified; never raises
       incidents.py      the state machine
-      notifications.py  Discord · Telegram · webhook, dry-run mode
+      notifications.py  the delivery outbox: Discord · Telegram · webhook, retries, dry-run mode
       uptime.py         windows, series, sparklines, dashboard figures
       http_client.py    the shared AsyncClient
     seed.py       demo account with real history
     cli.py        init-db · prune-checks
-  tests/          32 tests
+  tests/          42 tests
 frontend/
   src/
     app/(app)/    overview · monitors/[id] · incidents · channels · status-pages

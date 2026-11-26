@@ -12,6 +12,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from app.models.notification_delivery import NotificationDelivery
     from app.models.user import User
 
 
@@ -38,3 +39,6 @@ class NotificationChannel(Base, TimestampMixin):
     failed_count: Mapped[int] = mapped_column(Integer, default=0)
 
     user: Mapped["User"] = relationship(back_populates="channels")
+    deliveries: Mapped[list["NotificationDelivery"]] = relationship(
+        back_populates="channel", cascade="all, delete-orphan"
+    )

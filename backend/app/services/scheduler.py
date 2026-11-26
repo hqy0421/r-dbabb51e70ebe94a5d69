@@ -14,6 +14,10 @@ Three details matter more than the loop itself:
 * **Jitter.** Monitors created in the same second would otherwise stay in
   lockstep forever, producing a spike every interval.
 
+Every tick also drains the notification outbox: deliveries are database rows,
+so retries and whatever was pending when the process stopped are picked up
+here — a restart resumes alerting exactly where it stopped.
+
 Blocking database work runs in worker threads, so the loop keeps ticking while
 SQLite (or PostgreSQL) does its job.
 """
@@ -32,7 +36,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.base import utcnow
 from app.db.session import SessionLocal
-from app.models import Incident, Monitor, MonitorStatus
+from app.models import Monitor, MonitorStatus
 from app.services import incidents as incident_engine
 from app.services import notifications
 from app.services.checker import CheckResult, CheckTarget, run_check
@@ -110,6 +114,9 @@ class MonitorScheduler:
         while True:
             try:
                 await self.tick()
+                # Retries and deliveries that survived a restart are rows; the
+                # loop is what finds them again.
+                await notifications.deliver_due()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one bad tick must not end monitoring
@@ -182,9 +189,13 @@ class MonitorScheduler:
         transition = await asyncio.to_thread(self._store, monitor_id, result)
         if transition is None:
             return
-        # Alerts are sent from the loop, after the write: a slow webhook delays
-        # the alert, never the next check.
-        await self._alert(transition)
+        # The transition queued its deliveries in the same transaction; send
+        # them from the loop, after the write — a slow webhook delays the
+        # alert, never the next check.
+        try:
+            await notifications.deliver_due()
+        except Exception:  # noqa: BLE001 - a failed alert must not kill the worker
+            logger.exception("Delivery pass failed")
 
     @staticmethod
     def _store(monitor_id: int, result: CheckResult):
@@ -194,23 +205,6 @@ class MonitorScheduler:
                 return None
             _, transition = incident_engine.record_check(db, monitor, result)
             return transition if (transition.incident_opened or transition.incident_resolved) else None
-
-    async def _alert(self, transition) -> None:  # noqa: ANN001
-        incident = transition.incident_opened or transition.incident_resolved
-        recovered = transition.incident_resolved is not None
-        with SessionLocal() as db:
-            fresh = db.get(Incident, incident.id)
-            monitor = db.get(Monitor, transition.monitor_id)
-            if fresh is None or monitor is None:
-                return
-            alert = notifications.build_alert(monitor, fresh, recovered=recovered)
-            results = await notifications.dispatch(db, monitor.user_id, alert)
-            if results:
-                incident_engine.note(
-                    fresh, "notified", f"Alert sent — {'; '.join(results)[:200]}"
-                )
-                db.commit()
-        logger.info("%s alert for monitor %s: %s", alert.kind, transition.monitor_id, results)
 
 
 scheduler = MonitorScheduler()
@@ -234,11 +228,7 @@ async def run_manual_check(db: Session, monitor: Monitor):
     check, transition = incident_engine.record_check(db, monitor, result, manual=True)
 
     if transition.incident_opened or transition.incident_resolved:
-        incident = transition.incident_opened or transition.incident_resolved
-        alert = notifications.build_alert(
-            monitor, incident, recovered=transition.incident_resolved is not None
-        )
-        await notifications.dispatch(db, monitor.user_id, alert)
+        await notifications.deliver_due()
 
     return check, transition
 
